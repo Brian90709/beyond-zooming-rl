@@ -8,7 +8,7 @@ Status: finished 2026-12-09. Both arms (A: with the restore tool, C1: zoom only)
 evaluated at steps 25 and 50 on the 1000-question MME-RealWorld OCR set, clean and motion blur 2.
 
 Reports (4 pages, with the comparison to the zero-shot decision of Experiment B):
-[English](docs/rl_pilot_report.pdf) · [中文](docs/rl_pilot_report_zh.pdf)
+[English](docs/rl_pilot_report.pdf) · [繁體中文](docs/rl_pilot_report_zh.pdf)
 
 ## Result in short
 
