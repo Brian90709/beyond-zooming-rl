@@ -1,0 +1,131 @@
+diff --git a/run.py b/run.py
+index 28cadc5..2cf5c66 100644
+--- a/run.py
++++ b/run.py
+@@ -30,7 +30,7 @@ def cond_name(a):
+         pol += f"-{a.tool}"
+     if a.policy in ("rule", "rule_global") and a.rules_path:
+         pol += "-" + os.path.splitext(os.path.basename(a.rules_path))[0]
+-    if a.policy == "prompt_generic":
++    if a.policy in ("prompt_generic", "prompt_global"):
+         pol += f"-{a.restore_impl}"
+     if getattr(a, "crop_tool", None):
+         pol += f"+crop-{a.crop_tool}"
+@@ -75,7 +75,9 @@ async def main(a):
+     async def one(s):
+         nonlocal n_done
+         async with sem:
+-            wd = os.path.join(ROOT, "tmp", a.tag, re.sub(r"[^\w]", "_", cond_name(a) + "_" + s.id))
++            # model name in the path: two models evaluated on the same condition at once must not share image files
++            wd = os.path.join(ROOT, "tmp", a.tag, re.sub(r"[^\w]", "_", cond_name(a) + "_" +
++                                                         os.path.basename(model.rstrip("/")) + "_" + s.id))
+             if a.policy == "probe":
+                 try:
+                     txt, opts, labels = await agent.probe(client, model, s, a, wd, a.probe_region)
+@@ -139,7 +141,7 @@ if __name__ == "__main__":
+     p.add_argument("--severity", type=int, default=0)
+     p.add_argument("--policy", default="none",
+                    choices=["none", "forced", "oracle", "rule", "clean_crop", "global", "prompt_generic", "prompt_typed",
+-                            "placebo", "probe", "rule_global"])
++                            "placebo", "probe", "rule_global", "prompt_global"])
+     p.add_argument("--tool", default="identity")
+     p.add_argument("--restore_impl", default="oracle", help="implementation behind the generic restore tool")
+     p.add_argument("--return_both", action="store_true", help="return original + restored crop")
+diff --git a/src/agent.py b/src/agent.py
+index 428ce19..ae35f65 100644
+--- a/src/agent.py
++++ b/src/agent.py
+@@ -17,6 +17,9 @@ Policies (cfg.policy):
+   prompt_generic  image_restore_tool exposed in the prompt; implementation = cfg.restore_impl
+   prompt_typed    typed image_restore_tool (degradation arg) exposed; impl = FAMILY_TOOL[arg]
+   placebo         image_restore_tool exposed but returns the crop unchanged
++  prompt_global   RL pilot: argument-free image_restore_tool that replaces the WHOLE image with its restored version
++                  (cfg.restore_impl, from the global cache); the observation is the restored full image and later
++                  zooms crop it. Same behaviour as the training env (beyond-zooming-rl bz_toolbox.py)
+   clean_crop      upper bound for crop restoration: every zoom crop is replaced by the same region of the
+                   CLEAN image at its original resolution (a perfect restorer)
+ 
+@@ -200,7 +203,28 @@ class Episode:
+         rec["applied"] = tool
+         return [crop, restored] if self.cfg.return_both else [restored]
+ 
++    async def _restore_global(self, rec):
++        """prompt_global: replace the whole image by its restored version (cached like the `global` policy)."""
++        tool = self.cfg.restore_impl
++        rec["applied"] = tool
++        if not self._restored:
++            cache = global_cache_path(self.s.id, self.deg, self.sev, tool)
++            if os.path.exists(cache):
++                img = Image.open(cache).convert("RGB")
++            else:
++                img, dt = await _restore(tool, self.degraded, whole_image=True, kernel=self.kernel)
++                self.log["restore_time"] += dt
++                if img.size != self.clean_size:
++                    img = img.resize(self.clean_size, Image.LANCZOS)
++            if img.size != self.full.size:   # as the training env: keep the coordinates of the input image
++                img = img.resize(self.full.size, Image.LANCZOS)
++            self.full, self._restored = img, True
++        return [self.full]
++
+     async def _tool(self, name, args, rec):
++        if name == "image_restore_tool" and self.cfg.policy == "prompt_global":
++            imgs = await self._restore_global(rec)
++            return [crop_for_model(im) for im in imgs]
+         crop_box = parse_bbox(args, self.W, self.H, self.sx, self.sy)
+         bm = getattr(self.cfg, "box_map", None)
+         if bm and name == "image_zoom_in_tool" and not self._zoomed and self.s.id in bm:
+@@ -267,6 +291,9 @@ class Episode:
+                 os.makedirs(os.path.dirname(cache), exist_ok=True)
+                 full.save(cache + ".tmp.png", compress_level=1)
+                 os.replace(cache + ".tmp.png", cache)
++        self.clean_size, self._restored = clean.size, False
++        if cfg.policy == "prompt_global" and cfg.restore_impl == "oracle":
++            raise ValueError("prompt_global needs an explicit --restore_impl (the tool the policy was trained with)")
+         self.clean = clean if cfg.policy == "clean_crop" or getattr(cfg, "crop_tool", None) == "clean" else None
+         del clean
+         self.full = full
+@@ -277,7 +304,7 @@ class Episode:
+         self.log["model_input_size"] = model_img.size
+ 
+         mode = {"prompt_generic": "restore_generic", "prompt_typed": "restore_typed",
+-                "placebo": "placebo"}.get(cfg.policy, "zoom")
++                "placebo": "placebo", "prompt_global": "restore_global"}.get(cfg.policy, "zoom")
+         system, user_suffix, resp_suffix = prompts.build(mode)
+         q = prompts.QUESTION_TMPL.format(question=s.question, options=prompts.format_options(s.options)) + user_suffix
+         messages = [{"role": "system", "content": system},
+diff --git a/src/prompts.py b/src/prompts.py
+index 989789a..cbd356d 100644
+--- a/src/prompts.py
++++ b/src/prompts.py
+@@ -14,6 +14,13 @@ DEGRADATION_TYPES = ["low_resolution", "blur", "noise", "low_light", "jpeg_artif
+ RESTORE_TOOL_TYPED = ('{"type":"function","function":{"name":"image_restore_tool","description":"Restore a region of the image whose visual quality is too poor to answer the question. It crops the region given by the bounding box and removes the specified type of degradation, returning an enhanced version with recovered details. Use it when a zoomed-in region is still unclear.","parameters":{"type":"object","properties":{' + _BBOX_PARAM + ',"degradation":{"type":"string","enum":["low_resolution","blur","noise","low_light","jpeg_artifacts"],"description":"The type of degradation affecting the region: low_resolution (too few pixels, pixelated), blur (out of focus or motion blur), noise (grainy random speckles), low_light (too dark, underexposed), jpeg_artifacts (blocky compression artifacts)."},"label":{"type":"string","description":"The name or label of the object in the specified bounding box (optional)."}},"required":["bbox_2d","degradation"]}}}')
+ 
+ 
++# RL pilot (beyond-zooming-rl): whole-image restore tool without arguments; the model only decides *when*.
++# Must stay identical to bz_rl/prompts_rl.py:RESTORE_TOOL_GLOBAL (the text the policy was trained with).
++RESTORE_TOOL_GLOBAL = ('{"type":"function","function":{"name":"image_restore_tool","description":"Deblur the whole '
++                       'image when it is too blurry to answer the question (motion blur or camera shake). It returns '
++                       'a sharpened version of the full image; later zoom-ins are taken from the restored image.",'
++                       '"parameters":{"type":"object","properties":{},"required":[]}}}')
++
+ def system_prompt(tools):
+     return """You are a helpful assistant.
+ 
+@@ -52,7 +59,7 @@ def format_options(options):
+ 
+ 
+ def build(mode):
+-    """mode: 'zoom' (DeepEyes original), 'restore_generic', 'restore_typed', 'placebo'.
++    """mode: 'zoom' (DeepEyes original), 'restore_generic', 'restore_typed', 'placebo', 'restore_global'.
+     Returns (system, user_suffix, tool_response_suffix)."""
+     if mode == "zoom":
+         return system_prompt([ZOOM_TOOL]), USER_PROMPT_V2, USER_PROMPT_V2
+@@ -60,6 +67,8 @@ def build(mode):
+         return system_prompt([ZOOM_TOOL, RESTORE_TOOL_GENERIC]), USER_PROMPT_RESTORE, USER_PROMPT_RESTORE
+     if mode == "restore_typed":
+         return system_prompt([ZOOM_TOOL, RESTORE_TOOL_TYPED]), USER_PROMPT_RESTORE, USER_PROMPT_RESTORE
++    if mode == "restore_global":
++        return system_prompt([ZOOM_TOOL, RESTORE_TOOL_GLOBAL]), USER_PROMPT_RESTORE, USER_PROMPT_RESTORE
+     raise ValueError(mode)
+ 
+ 
